@@ -349,16 +349,6 @@
                                     </div>
                                 </div>
                             </div>
-                            <div class="col-lg-2">
-                                <label for="filter_mode" class="fw-semibold fs-12">Mode</label>
-                                <select id="filter_mode" class="form-control"
-                                    style="padding: 0.25rem 0.5rem; font-size: 0.875rem;">
-                                    <option value="all">All Mode</option>
-                                    @foreach ($priceModes as $priceMode)
-                                        <option value="{{ $priceMode->slug }}">{{ $priceMode->name }}</option>
-                                    @endforeach
-                                </select>
-                            </div>
                             <div class="col-lg-4">
                                 <label for="search_type" class="fw-semibold fs-12">Filter By</label>
                                 <div class="row g-3">
@@ -369,6 +359,7 @@
                                             <option value="order_number">Order Number</option>
                                             <option value="payment_status">Payment Status</option>
                                             <option value="due_date">Due Date</option>
+                                            <option value="mode">Mode</option>
                                         </select>
                                     </div>
                                     <div class="col-md-6">
@@ -387,6 +378,12 @@
                                             style="padding: 0.25rem 0.5rem;">
                                             <option value="asc">Ascending</option>
                                             <option value="desc">Descending</option>
+                                        </select>
+                                        <select id="search_mode" class="form-control d-none"
+                                            style="padding: 0.25rem 0.5rem; font-size: 0.875rem;">
+                                            @foreach ($priceModes as $priceMode)
+                                                <option value="{{ $priceMode->slug }}">{{ $priceMode->name }}</option>
+                                            @endforeach
                                         </select>
                                     </div>
                                 </div>
@@ -1095,7 +1092,7 @@
                         start: currentPage * 50,
                         length: 50,
                         filter: $('#filter').val(),
-                        mode: $('#filter_mode').val(),
+                        mode: $('#search_mode').val(),
                         start_date: $('#start_date').val(),
                         end_date: $('#end_date').val(),
                         search_type: $('#search_type').val(),
@@ -1178,7 +1175,7 @@
             window.buildExportParams = function() {
                 return {
                     filter: $('#filter').val() || '',
-                    mode: $('#filter_mode').val() || '',
+                    mode: $('#search_mode').val() || '',
                     start_date: $('#start_date').val() || '',
                     end_date: $('#end_date').val() || '',
                     search_type: $('#search_type').val() || '',
@@ -1203,6 +1200,8 @@
                 reloadActiveTab();
             });
 
+            let previousSearchType = $('#search_type').val();
+
             $('#search_type').on('change', function() {
                 const selected = $(this).val();
 
@@ -1210,15 +1209,30 @@
                     $('#search_keyword').addClass('d-none').val('');
                     $('#search_payment_status').removeClass('d-none');
                     $('#due_date_order').addClass('d-none');
+                    $('#search_mode').addClass('d-none');
                 } else if (selected === 'due_date') {
                     $('#search_keyword').addClass('d-none').val('');
                     $('#search_payment_status').addClass('d-none').val('');
                     $('#due_date_order').removeClass('d-none');
+                    $('#search_mode').addClass('d-none');
+                } else if (selected === 'mode') {
+                    $('#search_keyword').addClass('d-none').val('');
+                    $('#search_payment_status').addClass('d-none').val('');
+                    $('#due_date_order').addClass('d-none');
+                    $('#search_mode').removeClass('d-none');
                 } else {
                     $('#search_keyword').removeClass('d-none');
                     $('#search_payment_status').addClass('d-none').val('');
                     $('#due_date_order').addClass('d-none');
+                    $('#search_mode').addClass('d-none');
                 }
+
+                // Masuk ke / keluar dari filter Mode langsung memuat ulang,
+                // supaya mode yang terpilih (atau dilepasnya) langsung berlaku.
+                if (selected === 'mode' || previousSearchType === 'mode') {
+                    reloadActiveTab();
+                }
+                previousSearchType = selected;
             });
 
             $('#due_date_order').on('change', function() {
@@ -1233,14 +1247,14 @@
                     $('#search_keyword').val() + '|' +
                     $('#search_payment_status').val() + '|' +
                     $('#filter').val() + '|' +
-                    $('#filter_mode').val() + '|' +
+                    $('#search_mode').val() + '|' +
                     $('#start_date').val() + '|' +
                     $('#end_date').val() + '|' +
                     $('#due_date_order').val()
                 );
             }
 
-            $('#search_payment_status, #due_date_order, #filter, #filter_mode, #start_date, #end_date')
+            $('#search_payment_status, #due_date_order, #filter, #search_mode, #start_date, #end_date')
                 .on('keyup change', function(e) {
                     clearTimeout(searchTimer);
 
@@ -1483,7 +1497,7 @@
                         length: 50,
                         show_edited: 1, // 🔥 INI PARAMETER PEMBEDA
                         filter: $('#filter').val(),
-                        mode: $('#filter_mode').val(),
+                        mode: $('#search_mode').val(),
                         start_date: $('#start_date').val(),
                         end_date: $('#end_date').val(),
                         search_type: $('#search_type').val(),
@@ -1655,7 +1669,7 @@
                         start: deletedCurrentPage * 50,
                         length: 50,
                         filter: $('#filter').val(),
-                        mode: $('#filter_mode').val(),
+                        mode: $('#search_mode').val(),
                         start_date: $('#start_date').val(),
                         end_date: $('#end_date').val(),
                         search_type: $('#search_type').val(),
@@ -1740,7 +1754,7 @@
                     type: 'GET',
                     data: {
                         filter: $('#filter').val(),
-                        mode: $('#filter_mode').val(),
+                        mode: $('#search_mode').val(),
                         start_date: $('#start_date').val(),
                         end_date: $('#end_date').val(),
                         search_type: $('#search_type').val(),

@@ -199,7 +199,7 @@ class SaleListController extends Controller
      */
     private function applyModeFilter($orders, Request $request, bool $includeTrashedItems = false)
     {
-        if (! $request->filled('mode') || $request->mode === 'all') {
+        if ($request->search_type !== 'mode' || ! $request->filled('mode') || $request->mode === 'all') {
             return $orders;
         }
 
