@@ -186,7 +186,34 @@ class SaleListController extends Controller
             Order::where('status', 'sale list')->min('order_date')
         );
 
-        return view('erp.pages.sales.sale-list.sale-list', compact('order_number', 'transactionTypes', 'cashAccounts', 'bankAccounts', 'defaultAccount', 'exportYears'));
+        // Pilihan dropdown filter Mode (printing / sablon / polosan, dst).
+        $priceModes = PriceMode::active()->ordered()->get(['name', 'slug']);
+
+        return view('erp.pages.sales.sale-list.sale-list', compact('order_number', 'transactionTypes', 'cashAccounts', 'bankAccounts', 'defaultAccount', 'exportYears', 'priceModes'));
+    }
+
+    /**
+     * Filter mode item: order ikut tampil kalau minimal satu itemnya
+     * memakai mode yang dipilih. Order campuran (mis. sablon + polosan)
+     * muncul di kedua pilihan.
+     */
+    private function applyModeFilter($orders, Request $request, bool $includeTrashedItems = false)
+    {
+        if (! $request->filled('mode') || $request->mode === 'all') {
+            return $orders;
+        }
+
+        $mode = strtolower(trim($request->mode));
+
+        $orders->whereHas('orderItems', function ($query) use ($mode, $includeTrashedItems) {
+            if ($includeTrashedItems) {
+                $query->withTrashed();
+            }
+
+            $query->where('mode', $mode);
+        });
+
+        return $orders;
     }
 
     /**
@@ -224,6 +251,9 @@ class SaleListController extends Controller
                     break;
             }
         }
+
+        // 🔹 Filter mode item (printing / sablon / polosan)
+        $this->applyModeFilter($orders, $request);
 
         // 🔹 Filter payment status
         if ($request->search_type === 'payment_status' && $request->filled('payment_status')) {
@@ -1161,6 +1191,10 @@ class SaleListController extends Controller
                     break;
             }
         }
+
+        // 🔹 Filter mode item. Item order yang dihapus ikut terhapus (soft
+        // delete), jadi item trashed tetap dihitung di tab ini.
+        $this->applyModeFilter($orders, $request, true);
 
         // 🔹 Filter berdasarkan customer
         if ($request->search_type === 'customer' && $request->filled('search_keyword')) {
