@@ -77,7 +77,7 @@
                                 <div class="form-check">
                                     <input class="form-check-input" type="checkbox" id="only_estimated">
                                     <label class="form-check-label fs-12" for="only_estimated">
-                                        Hanya yang harganya taksiran
+                                        Hanya yang pending / taksiran
                                     </label>
                                 </div>
                             </div>
@@ -152,8 +152,10 @@
                         render: function(value, type, row) {
                             if (type !== 'display') return value;
 
-                            return row.is_estimated ?
-                                value + ' <span class="badge-taksiran">taksiran</span>' :
+                            // cost_label: 'Pending' (belum ada batch, modal 0
+                            // sampai batch berikutnya masuk) atau 'Taksiran'.
+                            return row.cost_label ?
+                                value + ' <span class="badge-taksiran">' + row.cost_label.toLowerCase() + '</span>' :
                                 value;
                         },
                     },

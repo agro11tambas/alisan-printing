@@ -1412,6 +1412,11 @@ class SaleReturnController extends Controller
                 ->update(['deleted_at' => now()]);
 
             DB::commit();
+
+            // Barang retur yang tadinya kembali ke batch harus ditarik lagi
+            // sekarang, bukan menunggu cron malam.
+            FifoCostService::recostOrderSafely($saleReturn->sale_order_id);
+
             return redirect()->back()->with('success', 'Sale return berhasil dihapus.');
         } catch (\Exception $e) {
             DB::rollBack();
@@ -1496,6 +1501,9 @@ class SaleReturnController extends Controller
                 ->update(['deleted_at' => now()]);
 
             DB::commit();
+
+            FifoCostService::recostOrderSafely($saleReturn->sale_order_id);
+
             return back()->with('success', 'Sale Return berhasil dihapus permanen oleh Owner.');
         } catch (\Throwable $e) {
             DB::rollBack();
@@ -2165,6 +2173,9 @@ class SaleReturnController extends Controller
                 ->forceDelete();
 
             DB::commit();
+
+            FifoCostService::recostOrderSafely($saleReturn->sale_order_id);
+
             return redirect()->back()->with('success', 'Order beserta item & relasinya berhasil dihapus permanen!');
         } catch (\Exception $e) {
             DB::rollBack();
@@ -2263,6 +2274,9 @@ class SaleReturnController extends Controller
                 ->update(['deleted_at' => null]);
 
             DB::commit();
+
+            FifoCostService::recostOrderSafely($saleReturn->sale_order_id);
+
             return redirect()->back()->with('success', 'Sale Return berhasil direstore!');
         } catch (\Exception $e) {
             DB::rollBack();

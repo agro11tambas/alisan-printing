@@ -22,6 +22,7 @@ use Illuminate\Support\Facades\Log;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use App\Services\FifoCostService;
 use App\Services\ProductCostService;
 use Illuminate\Support\Facades\Auth;
 
@@ -1064,6 +1065,11 @@ class PurchaseReturnController extends Controller
             $purchaseReturn->delete();
 
             DB::commit();
+
+            // Retur ini tadinya memotong batch purchase item asalnya. Setelah
+            // dihapus, batch itu harus utuh lagi sekarang juga.
+            FifoCostService::recostProductsSafely($productIds);
+
             return back()->with('success', 'Purchase Return berhasil dihapus.');
         } catch (\Exception $e) {
             DB::rollBack();

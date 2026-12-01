@@ -533,9 +533,23 @@ class PurchaseOrderController extends Controller
                 ->lockForUpdate()
                 ->firstOrFail();
 
+            // Dicatat sebelum dihapus: force delete ikut membuang riwayat
+            // stock in Purchase List anaknya, yaitu batch FIFO produk ini.
+            $productIds = \App\Models\PurchaseItem::withTrashed()
+                ->whereIn('purchase_id', Purchase::withTrashed()
+                    ->where('parent_purchase_id', $purchase->id)
+                    ->pluck('id')
+                    ->push($purchase->id))
+                ->pluck('product_id')
+                ->filter()
+                ->unique()
+                ->all();
+
             $filesToDelete = $forceDeleteService->execute($purchase);
 
             DB::commit();
+
+            \App\Services\FifoCostService::recostProductsSafely($productIds);
 
             foreach ($filesToDelete as $file) {
                 if (is_file($file)) {

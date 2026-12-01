@@ -4444,6 +4444,10 @@ class SaleListController extends Controller
 
             DB::commit();
 
+            // Batch yang dimakan order ini harus kembali tersedia sekarang,
+            // bukan menunggu cron malam.
+            FifoCostService::recostOrderSafely($order->id);
+
             return $this->deleteResponse($request, true, 'Order berhasil dihapus.');
         } catch (\Exception $e) {
             DB::rollBack();
@@ -4987,6 +4991,8 @@ class SaleListController extends Controller
             $order->delete();
 
             DB::commit();
+
+            FifoCostService::recostOrderSafely($order->id);
 
             return redirect()->back()->with('success', 'Order berhasil dihapus total. Semua stok direset ke 0 (efek order hilang sepenuhnya).');
         } catch (\Throwable $e) {
@@ -5858,6 +5864,8 @@ class SaleListController extends Controller
 
             DB::commit();
 
+            FifoCostService::recostOrderSafely($order->id);
+
             return redirect()->back()->with('success', 'Order beserta item & relasinya berhasil dihapus permanen!');
         } catch (\Exception $e) {
             DB::rollBack();
@@ -6087,6 +6095,10 @@ class SaleListController extends Controller
                 ->update(['deleted_at' => null]);
 
             DB::commit();
+
+            // Penjualan ini ikut memakan batch lagi; COGS laporannya juga
+            // ditulis ulang oleh rebuild, bukan angka lama saat dihapus.
+            FifoCostService::recostOrderSafely($order->id);
 
             return back()->with('success', 'Order berhasil direstore!');
         } catch (\Throwable $e) {

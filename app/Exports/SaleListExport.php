@@ -3,7 +3,9 @@
 namespace App\Exports;
 
 use App\Models\Order;
+use App\Models\CostSetting;
 use App\Models\OrderItem;
+use App\Services\FifoCostService;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
@@ -40,14 +42,25 @@ class SaleListExport extends BaseExcelExport
 
     /**
      * Isi kolom Ket. Modal untuk baris yang sebagian modalnya tidak tertutup
-     * batch mana pun. Barang yang terjual melebihi stok yang sudah di-stock in
-     * pada tanggal penjualan itu dinilai dengan harga batch terakhir, jadi
-     * angkanya taksiran dan bisa berubah setelah stock in-nya dibereskan.
+     * batch mana pun (lihat FifoCostService::costStatusLabel()):
+     *
+     * Pending  : bagian tanpa batch bermodal 0 dulu, dan terisi otomatis
+     *            begitu batch aktif berikutnya masuk.
+     * Taksiran : penjualan lama yang bagian tanpa batch-nya dinilai dengan
+     *            harga batch terdekat.
      */
-    private const LABEL_TAKSIRAN = 'Taksiran';
+    private const LABEL_PENDING = FifoCostService::LABEL_PENDING;
+
+    private const LABEL_TAKSIRAN = FifoCostService::LABEL_TAKSIRAN;
 
     /** Warna baris bermodal taksiran: kuning lembut, menang atas warna belang. */
     private const TAKSIRAN_COLOR = 'FFFFF2CC';
+
+    /** Warna baris bermodal pending: oranye lembut, beda dari taksiran. */
+    private const PENDING_COLOR = 'FFFCE4D6';
+
+    /** Titik potong aturan Pending, dibaca sekali per export. */
+    private ?Carbon $passiveFrom = null;
 
     /** Kolom teks panjang yang rata kiri: Customer, Nama Product, dan SKU. */
     private const TEXT_COLUMNS = [3, 4, 5];
@@ -59,6 +72,8 @@ class SaleListExport extends BaseExcelExport
 
     protected function build(): void
     {
+        $this->passiveFrom = CostSetting::passiveWarehouseFrom();
+
         $sheet = $this->makeSheet('Sale List', true);
 
         $this->writeHeader($sheet, self::HEADERS, false);
@@ -139,7 +154,7 @@ class SaleListExport extends BaseExcelExport
 
         foreach ($items as $index => $item) {
             $currentRow++;
-            $values = $this->itemColumns($item);
+            $values = $this->itemColumns($item, $order->order_date);
 
             if ($index === 0) {
                 array_unshift($values, $invoice, $orderDate, $customer);
@@ -163,7 +178,7 @@ class SaleListExport extends BaseExcelExport
     /**
      * Kolom D sampai J untuk satu order item.
      */
-    private function itemColumns(OrderItem $item): array
+    private function itemColumns(OrderItem $item, $orderDate): array
     {
         if ($item->productBundle) {
             $name = $item->productBundle->items
@@ -188,7 +203,7 @@ class SaleListExport extends BaseExcelExport
             $item->unit_name ?? '-',
             $item->mode ? ucfirst(strtolower($item->mode)) : '-',
             $unitPrice,
-            ...$this->costColumns($item, $unitPrice),
+            ...$this->costColumns($item, $unitPrice, $orderDate),
         ];
     }
 
@@ -208,7 +223,7 @@ class SaleListExport extends BaseExcelExport
      * Unit Price di sebelahnya, jadi pada baris yang dijual per Dus ketiganya
      * sama-sama harga per Dus.
      */
-    private function costColumns(OrderItem $item, float $unitPrice): array
+    private function costColumns(OrderItem $item, float $unitPrice, $orderDate): array
     {
         $cost = $item->cost;
 
@@ -222,7 +237,7 @@ class SaleListExport extends BaseExcelExport
         return [
             $unitCost,
             $unitPrice - $unitCost,
-            $cost->is_estimated ? self::LABEL_TAKSIRAN : null,
+            FifoCostService::costStatusLabel((bool) $cost->is_estimated, $orderDate, $this->passiveFrom),
         ];
     }
 
@@ -250,7 +265,16 @@ class SaleListExport extends BaseExcelExport
             ->setFillType(Fill::FILL_SOLID)
             ->getStartColor()->setARGB(self::TAKSIRAN_COLOR);
 
+        $pending = new Conditional;
+        $pending->setConditionType(Conditional::CONDITION_EXPRESSION)
+            ->addCondition('$M2="'.self::LABEL_PENDING.'"')
+            ->setStopIfTrue(true);
+        $pending->getStyle()->getFill()
+            ->setFillType(Fill::FILL_SOLID)
+            ->getStartColor()->setARGB(self::PENDING_COLOR);
+
         $sheet->getStyle($range)->setConditionalStyles([
+            $pending,
             $estimated,
             ...$sheet->getStyle($range)->getConditionalStyles(),
         ]);

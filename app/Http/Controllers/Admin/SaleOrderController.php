@@ -1636,15 +1636,22 @@ class SaleOrderController extends Controller
                 $fifo->rebuildForOrder($order->id);
                 $totalCogs = $fifo->costOfOrder($order->id);
 
+                // Rumus HPP tetap harus sama persis dengan Sale List store/edit:
+                // fixed_cost itu per satuan dasar (pcs), jadi dikali qty_base,
+                // dan isi bundle dikali qty komponennya. Dulu di sini dikali
+                // quantity satuan jual, sehingga order per Dus kekecilan sebesar
+                // faktor konversinya.
                 foreach ($order->orderItems as $orderItem) {
+                    $costQty = $orderItem->qty_base ?? $orderItem->quantity;
+
                     if ($orderItem->product_id && !$orderItem->product_bundle_id) {
-                        $totalFixedCogs += ($orderItem->product->fixed_cost ?? 0) * $orderItem->quantity;
+                        $totalFixedCogs += ($orderItem->product?->fixed_cost ?? 0) * $costQty;
                     } elseif ($orderItem->product_bundle_id) {
                         $bundleFixedCost = $orderItem->productBundle->items->sum(
-                            fn ($bundleItem) => $bundleItem->product->fixed_cost ?? 0
+                            fn ($bundleItem) => ($bundleItem->product->fixed_cost ?? 0) * ($bundleItem->quantity ?? 1)
                         );
 
-                        $totalFixedCogs += $bundleFixedCost * $orderItem->quantity;
+                        $totalFixedCogs += $bundleFixedCost * $costQty;
                     }
                 }
 

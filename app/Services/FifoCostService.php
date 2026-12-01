@@ -69,6 +69,12 @@ class FifoCostService
     /** Status order yang dianggap penjualan terealisasi. */
     private const SALE_ORDER_STATUS = 'Sale List';
 
+    /** Isi kolom Ket. Modal: modal belum ada batch, dinilai 0 dulu. */
+    public const LABEL_PENDING = 'Pending';
+
+    /** Isi kolom Ket. Modal: penjualan lama yang modalnya ditaksir. */
+    public const LABEL_TAKSIRAN = 'Taksiran';
+
     /** transaction_type baris financial_reports untuk selisih opname. */
     public const FINANCIAL_TYPE_OPNAME = 'stock_opname';
 
@@ -190,6 +196,18 @@ class FifoCostService
     /** Akumulasi retur per baris penjualan: [order_item_id => [qty, cost]]. */
     private array $returnAdjustments = [];
 
+    /**
+     * Retur yang muncul di garis waktu SEBELUM penjualannya sendiri, per
+     * baris penjualan. Terjadi kalau tanggal retur sama persis dengan tanggal
+     * order (retur diurut lebih dulu pada cap waktu yang sama) atau lebih
+     * awal (misalnya tanggal order diedit mundur). Dulu retur seperti ini
+     * dilewati diam-diam: COGS returnya 0 dan barangnya tidak kembali ke
+     * batch. Sekarang ditahan, lalu diproses tepat setelah penjualannya.
+     *
+     * @var array<int, array<int, object>>
+     */
+    private array $deferredReturns = [];
+
     private array $consumptionBuffer = [];
 
     private array $orderCostBuffer = [];
@@ -293,7 +311,16 @@ class FifoCostService
      */
     public function rebuildForOrder(int $orderId): array
     {
-        $productIds = $this->productIdsOfOrders([$orderId]);
+        // Produk yang SEKARANG ada di order, ditambah produk yang dulu sempat
+        // dimakan order ini menurut ledger. Yang kedua penting saat sebuah
+        // item dihapus lewat edit, atau seluruh order dihapus: barisnya sudah
+        // tidak ada di order_items, tapi batch yang dulu dia makan harus
+        // dikembalikan. Tanpa itu sisa batch dan avg cost produk tersebut
+        // tertinggal salah sampai cron malam.
+        $productIds = array_values(array_unique(array_merge(
+            $this->productIdsOfOrders([$orderId]),
+            $this->productIdsConsumedByOrder($orderId)
+        )));
 
         // Dulu order tanpa produk yang bisa dikenali ikut mengirim null, dan
         // null berarti rebuild penuh -- satu order aneh cukup untuk menghapus
@@ -304,6 +331,63 @@ class FifoCostService
         }
 
         return $this->rebuild($productIds);
+    }
+
+    /**
+     * Hitung ulang FIFO setelah order (atau returnya) dihapus/dipulihkan.
+     *
+     * Dipanggil SESUDAH commit: penghapusannya sendiri tidak boleh batal
+     * hanya karena perhitungan ulang gagal. Kalau gagal, dicatat, dan cron
+     * cost:rebuild-fifo malam yang membereskan.
+     */
+    public static function recostOrderSafely(?int $orderId): void
+    {
+        if (! $orderId) {
+            return;
+        }
+
+        try {
+            app(self::class)->rebuildForOrder($orderId);
+        } catch (\Throwable $e) {
+            report($e);
+        }
+    }
+
+    /**
+     * Sama seperti recostOrderSafely(), untuk daftar produk.
+     *
+     * @param  array<int>  $productIds
+     */
+    public static function recostProductsSafely(array $productIds): void
+    {
+        $productIds = array_values(array_unique(array_filter(array_map('intval', $productIds))));
+
+        if ($productIds === []) {
+            return;
+        }
+
+        try {
+            app(self::class)->rebuild($productIds);
+        } catch (\Throwable $e) {
+            report($e);
+        }
+    }
+
+    /**
+     * Produk yang tercatat dimakan sebuah order di ledger FIFO terakhir.
+     *
+     * @return array<int>
+     */
+    private function productIdsConsumedByOrder(int $orderId): array
+    {
+        return DB::table('cost_consumptions')
+            ->where('order_id', $orderId)
+            ->distinct()
+            ->pluck('product_id')
+            ->map(fn ($id) => (int) $id)
+            ->filter()
+            ->values()
+            ->all();
     }
 
     /**
@@ -358,9 +442,13 @@ class FifoCostService
      */
     public function costOfOrder(int $orderId): float
     {
-        return (float) DB::table('order_item_costs')
-            ->where('order_id', $orderId)
-            ->sum('total_cost');
+        // Join ke order_items supaya baris modal milik item yang sudah dihapus
+        // (lewat edit order) tidak ikut terjumlah.
+        return (float) DB::table('order_item_costs as oic')
+            ->join('order_items as oi', 'oi.id', '=', 'oic.order_item_id')
+            ->whereNull('oi.deleted_at')
+            ->where('oic.order_id', $orderId)
+            ->sum('oic.total_cost');
     }
 
     /**
@@ -536,6 +624,36 @@ class FifoCostService
 
         foreach (array_chunk($this->orderItemIdsInScope($scope), 1000) as $chunk) {
             DB::table('order_item_costs')->whereIn('order_item_id', $chunk)->delete();
+        }
+
+        $this->clearOrphanOrderItemCosts();
+    }
+
+    /**
+     * Buang baris modal yang item atau order-nya sudah tidak dihitung lagi.
+     *
+     * orderItemIdsInScope() hanya mengenal item yang masih hidup, jadi baris
+     * modal milik item yang dihapus lewat edit order, order yang dihapus, atau
+     * order yang keluar dari status Sale List tidak pernah ikut terhapus oleh
+     * rebuild bertarget. Baris yatim itu ikut terjumlah ke COGS order-nya.
+     */
+    private function clearOrphanOrderItemCosts(): void
+    {
+        $orphanIds = DB::table('order_item_costs as oic')
+            ->leftJoin('order_items as oi', 'oi.id', '=', 'oic.order_item_id')
+            ->leftJoin('orders as o', 'o.id', '=', 'oi.order_id')
+            ->where(function ($query) {
+                $query->whereNull('oi.id')
+                    ->orWhereNotNull('oi.deleted_at')
+                    ->orWhereNull('o.id')
+                    ->orWhereNotNull('o.deleted_at')
+                    ->orWhere('o.status', '<>', self::SALE_ORDER_STATUS);
+            })
+            ->pluck('oic.id')
+            ->all();
+
+        foreach (array_chunk($orphanIds, 1000) as $chunk) {
+            DB::table('order_item_costs')->whereIn('id', $chunk)->delete();
         }
     }
 
@@ -782,16 +900,34 @@ class FifoCostService
     {
         $opening = [];
 
+        // Harga stok awal per produk = rata-rata TERTIMBANG qty dari baris
+        // gudang yang rate-nya sudah diisi. Dulu AVG() biasa per baris gudang:
+        // gudang A 1.000 @300 dan gudang B 10 @0 (rate belum diisi) menjadi
+        // 150, padahal hampir seluruh barangnya bernilai 300. Baris yang rate-nya
+        // kosong ikut dinilai dengan rate rata-rata itu, bukan dianggap gratis.
+        // Kalau tidak ada qty yang ber-rate, jatuh ke rata-rata rate yang terisi.
         DB::table('inventory_stocks')
-            ->select('product_id', DB::raw('SUM(opening_stock) AS qty'), DB::raw('AVG(opening_rate) AS rate'))
+            ->select([
+                'product_id',
+                DB::raw('SUM(opening_stock) AS qty'),
+                DB::raw('SUM(CASE WHEN opening_rate > 0 AND opening_stock > 0 THEN opening_stock * opening_rate ELSE 0 END) AS rated_value'),
+                DB::raw('SUM(CASE WHEN opening_rate > 0 AND opening_stock > 0 THEN opening_stock ELSE 0 END) AS rated_qty'),
+                DB::raw('AVG(CASE WHEN opening_rate > 0 THEN opening_rate END) AS rate_avg'),
+            ])
             ->when($scope !== null, fn ($query) => $query->whereIn('product_id', $scope))
             ->groupBy('product_id')
             ->orderBy('product_id')
             ->get()
             ->each(function ($row) use (&$opening) {
+                $ratedQty = (float) $row->rated_qty;
+
+                $rate = $ratedQty > 0
+                    ? round((float) $row->rated_value / $ratedQty, 5)
+                    : (float) ($row->rate_avg ?? 0);
+
                 $opening[(int) $row->product_id] = [
                     'qty' => (float) $row->qty,
-                    'rate' => (float) $row->rate,
+                    'rate' => $rate,
                 ];
             });
 
@@ -1426,6 +1562,14 @@ class FifoCostService
         }
 
         $this->flushOrderCosts();
+
+        // Retur yang tadi datang lebih dulu dari penjualan ini baru bisa
+        // diproses sekarang, setelah batch yang dimakan penjualannya jelas.
+        foreach ($this->deferredReturns[$orderItemId] ?? [] as $deferredReturn) {
+            $this->applyReturn($deferredReturn);
+        }
+
+        unset($this->deferredReturns[$orderItemId]);
     }
 
     /**
@@ -1445,19 +1589,30 @@ class FifoCostService
         $estimated = false;
 
         foreach ($this->takeFromQueue($productId, $qty, (string) $event->event_date) as $take) {
-            $this->rememberAllocation($orderItemId, $productId, $take['layer'], $take['index'], $take['qty'], $take['cost']);
-
             // Hanya penjualan sejak titik potong passiveFrom yang menunggu
             // batch berikutnya. Penjualan taksiran yang lebih tua dibiarkan
             // apa adanya: kalau ikut, dia menyerobot batch baru dan HPP
             // periode lama bergeser besar.
-            if ($take['estimated'] && $this->passiveFrom !== null
-                && (string) $event->event_date >= $this->passiveFrom->toDateTimeString()) {
+            //
+            // Bagian yang menunggu itu modalnya PENDING: dinilai 0, bukan
+            // ditaksir dari harga batch lain. Angka taksiran terlihat seperti
+            // modal sungguhan padahal barangnya belum pernah masuk; nol yang
+            // ditandai Pending jujur bahwa modalnya belum diketahui. Begitu
+            // batch aktif berikutnya datang, coverDeficits() mengisinya.
+            $pending = $take['estimated'] && $this->isPendingSale((string) $event->event_date);
+
+            if ($pending) {
+                $take['cost'] = 0.0;
+            }
+
+            $this->rememberAllocation($orderItemId, $productId, $take['layer'], $take['index'], $take['qty'], $take['cost']);
+
+            if ($pending) {
                 $this->deficits[$productId][] = [
                     'event' => $event,
                     'order_item' => $orderItemId,
                     'qty' => $take['qty'],
-                    'cost' => $take['cost'],
+                    'cost' => 0.0,
                     'allocation' => array_key_last($this->saleAllocations[$orderItemId]),
                 ];
                 $this->deficitItems[$orderItemId] = true;
@@ -1618,6 +1773,11 @@ class FifoCostService
             }
 
             foreach ($this->deficits[$productId] as $deficit) {
+                // Habis karena barangnya sudah diretur: tidak ada lagi yang Pending.
+                if ($deficit['qty'] <= self::EPSILON) {
+                    continue;
+                }
+
                 $this->pushConsumption($deficit['event'], $productId, null, $deficit['qty'], $deficit['cost'], true);
                 $this->stillEstimated[$deficit['order_item']] = true;
             }
@@ -1652,6 +1812,42 @@ class FifoCostService
                 $this->stats['estimated_items']--;
             }
         }
+    }
+
+    /**
+     * Apakah penjualan pada tanggal ini ikut aturan Pending: kekurangan batch
+     * dinilai 0 dan menunggu batch aktif berikutnya. Penjualan sebelum titik
+     * potong passiveFrom tetap memakai harga taksiran seperti dulu.
+     */
+    private function isPendingSale(string $eventDate): bool
+    {
+        return $this->passiveFrom !== null
+            && $eventDate >= $this->passiveFrom->toDateTimeString();
+    }
+
+    /**
+     * Label keterangan modal satu baris penjualan, untuk layar dan export.
+     *
+     * Pending  : sebagian barangnya belum punya batch; bagian itu bermodal 0
+     *            dan akan terisi saat batch aktif berikutnya masuk.
+     * Taksiran : penjualan lama (sebelum titik potong batch gudang pasif) yang
+     *            kekurangannya dinilai dengan harga batch terdekat.
+     *
+     * $passiveFrom diminta dari pemanggil (CostSetting::passiveWarehouseFrom())
+     * supaya export ribuan baris tidak membaca setelan sekali per baris.
+     */
+    public static function costStatusLabel(bool $isEstimated, $orderDate, ?Carbon $passiveFrom): ?string
+    {
+        if (! $isEstimated) {
+            return null;
+        }
+
+        if ($passiveFrom !== null && $orderDate !== null
+            && Carbon::parse($orderDate)->gte($passiveFrom)) {
+            return self::LABEL_PENDING;
+        }
+
+        return self::LABEL_TAKSIRAN;
     }
 
     private function rememberAllocation(int $orderItemId, int $productId, ?int $layerId, ?int $index, float $qty, float $cost): void
@@ -1718,8 +1914,16 @@ class FifoCostService
     private function applyReturn(object $event): void
     {
         $orderItemId = (int) $event->order_item_id;
+
+        // Penjualannya belum diputar: tahan dulu, lihat $deferredReturns.
+        if (! isset($this->saleQtyBase[$orderItemId])) {
+            $this->deferredReturns[$orderItemId][] = $event;
+
+            return;
+        }
+
         $allocations = $this->saleAllocations[$orderItemId] ?? null;
-        $soldQty = $this->saleQtyBase[$orderItemId] ?? 0.0;
+        $soldQty = $this->saleQtyBase[$orderItemId];
 
         if ($allocations === null || $soldQty <= 0) {
             return;
@@ -1745,11 +1949,18 @@ class FifoCostService
         $restoreShare = $returned > 0 ? $canceled / $returned : 0.0;
         $creditedCost = 0.0;
 
-        foreach ($allocations as $allocation) {
+        foreach ($allocations as $allocationIndex => $allocation) {
             $qty = $allocation['qty'] * $fraction;
 
             if ($qty <= self::EPSILON) {
                 continue;
+            }
+
+            // Bagian Pending yang barangnya sudah kembali tidak perlu lagi
+            // ditutup batch. Tanpa ini batch yang datang belakangan tetap
+            // memakan qty penuhnya, padahal sebagian sudah diretur.
+            if ($allocation['layer'] === null) {
+                $this->reduceDeficit($allocation['product'], $orderItemId, $allocationIndex, $qty);
             }
 
             $restoreQty = $qty * $restoreShare;
@@ -1776,6 +1987,20 @@ class FifoCostService
         ];
 
         $this->stats['returns']++;
+    }
+
+    /** Kurangi kekurangan (Pending) milik satu alokasi penjualan. */
+    private function reduceDeficit(int $productId, int $orderItemId, int $allocationIndex, float $qty): void
+    {
+        foreach ($this->deficits[$productId] ?? [] as $i => $deficit) {
+            if ($deficit['order_item'] !== $orderItemId || $deficit['allocation'] !== $allocationIndex) {
+                continue;
+            }
+
+            $this->deficits[$productId][$i]['qty'] = max(0.0, $deficit['qty'] - $qty);
+
+            return;
+        }
     }
 
     private function restoreToLayer(array $allocation, float $qty): void

@@ -17,6 +17,7 @@ use App\Models\Purchase;
 use App\Models\PurchaseEditHistory;
 use App\Models\PurchaseItem;
 use App\Models\Supplier;
+use App\Services\FifoCostService;
 use App\Services\ProductCostService;
 use App\Services\PurchaseListForceDeleteService;
 use App\Services\UnitConversionService;
@@ -1420,6 +1421,11 @@ class PurchaseListController extends Controller
 
             DB::commit();
 
+            // Harga/qty/tujuan stok yang diedit mengubah batch FIFO dan HPP
+            // penjualan yang memakainya. Termasuk produk yang dibuang dari
+            // purchase ini, supaya batch lamanya ikut hilang.
+            FifoCostService::recostProductsSafely(array_merge($oldItems->keys()->all(), $requestKeys));
+
             $redirectUrl = '/erp/purchases/purchase-list';
 
             if ($purchase->parent_purchase_id) {
@@ -1585,6 +1591,10 @@ class PurchaseListController extends Controller
 
             DB::commit();
 
+            // Batch dari purchase ini gugur, penjualan yang memakainya harus
+            // pindah ke batch lain (atau Pending).
+            FifoCostService::recostProductsSafely($productIds);
+
             return back()->with('success', 'Purchase berhasil dihapus.');
         } catch (\Exception $e) {
             DB::rollBack();
@@ -1614,11 +1624,23 @@ class PurchaseListController extends Controller
                 ->lockForUpdate()
                 ->firstOrFail();
             $parentPurchaseId = $purchase->parent_purchase_id;
+
+            // Dicatat sebelum dihapus: force delete ikut membuang riwayat
+            // stock in, yaitu batch FIFO produk-produk ini.
+            $productIds = PurchaseItem::withTrashed()
+                ->where('purchase_id', $purchase->id)
+                ->pluck('product_id')
+                ->filter()
+                ->unique()
+                ->all();
+
             $filesToDelete = $forceDeleteService->execute($purchase);
 
             $this->refreshParentPurchaseProgress($parentPurchaseId);
 
             DB::commit();
+
+            FifoCostService::recostProductsSafely($productIds);
 
             foreach ($filesToDelete as $file) {
                 if (is_file($file)) {

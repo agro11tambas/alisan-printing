@@ -234,6 +234,7 @@ class FifoCostController extends Controller
         }
 
         $total = (clone $query)->count();
+        $passiveFrom = CostSetting::passiveWarehouseFrom();
 
         // Terbaru dulu, seperti listing lain di aplikasi. Urutan kedua dan
         // ketiga menjaga baris-baris milik satu invoice tetap berdampingan dan
@@ -245,7 +246,7 @@ class FifoCostController extends Controller
             ->offset($start)
             ->limit($length)
             ->get()
-            ->map(function ($row) {
+            ->map(function ($row) use ($passiveFrom) {
                 $type = $row->sale_return_item_id ? 'Retur' : 'Jual';
 
                 if ($row->is_defect) {
@@ -264,6 +265,11 @@ class FifoCostController extends Controller
                     'unit_cost' => number_format((float) $row->unit_cost, 2, ',', '.'),
                     'subtotal' => number_format((float) $row->subtotal, 0, ',', '.'),
                     'is_estimated' => (bool) $row->is_estimated,
+                    'cost_label' => FifoCostService::costStatusLabel(
+                        (bool) $row->is_estimated,
+                        $row->order_date,
+                        $passiveFrom
+                    ),
                 ];
             });
 
