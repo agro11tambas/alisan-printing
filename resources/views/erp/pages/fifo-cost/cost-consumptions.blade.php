@@ -142,7 +142,16 @@
                         data: 'order_date'
                     },
                     {
-                        data: 'product_name'
+                        data: 'product_name',
+                        render: function(value, type, row) {
+                            if (type !== 'display' || !row.bundle) return value;
+
+                            // Isi bundle: tampilkan nama bundle asalnya di bawah
+                            // nama produk, supaya kelihatan komponen mana yang Pending.
+                            var bundle = $('<div>').text(row.bundle).html();
+                            return $('<div>').text(value).html() +
+                                '<div class="text-muted fs-11">isi bundle: ' + bundle + '</div>';
+                        },
                     },
                     {
                         data: 'type'

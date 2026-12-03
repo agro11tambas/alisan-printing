@@ -1804,7 +1804,9 @@ class FifoCostService
                 ->update([
                     'total_cost' => DB::raw('total_cost + '.number_format($delta, 4, '.', '')),
                     'unit_cost' => DB::raw('CASE WHEN qty_base > 0 THEN ROUND(total_cost / qty_base, 5) ELSE 0 END'),
-                    'margin' => DB::raw('revenue - total_cost'),
+                    // Masih Pending: modalnya belum final (sebagian 0), jadi
+                    // margin ditulis 0, bukan selisih yang kelihatan untung besar.
+                    'margin' => $estimated ? 0 : DB::raw('revenue - total_cost'),
                     'is_estimated' => $estimated,
                 ]);
 

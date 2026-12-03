@@ -195,12 +195,17 @@ class FifoCostController extends Controller
             ->join('orders as o', 'o.id', '=', 'c.order_id')
             ->join('products as p', 'p.id', '=', 'c.product_id')
             ->leftJoin('cost_layers as l', 'l.id', '=', 'c.cost_layer_id')
+            // Baris isi bundle diberi tanda nama bundle-nya.
+            ->leftJoin('order_items as oi', 'oi.id', '=', 'c.order_item_id')
+            ->leftJoin('product_bundles as pb', 'pb.id', '=', 'oi.product_bundle_id')
             ->whereNull('o.deleted_at')
             ->select([
                 'c.id',
                 'o.order_number',
                 'o.order_date',
                 'p.name AS product_name',
+                'pb.name AS bundle_name',
+                'pb.sku AS bundle_sku',
                 'l.reference AS batch_reference',
                 'l.layer_date AS batch_date',
                 'c.qty',
@@ -217,6 +222,7 @@ class FifoCostController extends Controller
             $query->where(function ($q) use ($keyword) {
                 $q->where('o.order_number', 'like', $keyword)
                     ->orWhere('p.name', 'like', $keyword)
+                    ->orWhere('pb.name', 'like', $keyword)
                     ->orWhere('l.reference', 'like', $keyword);
             });
         }
@@ -257,6 +263,7 @@ class FifoCostController extends Controller
                     'order_number' => $row->order_number,
                     'order_date' => $row->order_date ? date('d/m/Y', strtotime($row->order_date)) : '-',
                     'product_name' => $row->product_name,
+                    'bundle' => $row->bundle_name ?: $row->bundle_sku,
                     'type' => $type,
                     'batch' => $row->batch_reference
                         ? $row->batch_reference.' ('.date('d/m/Y', strtotime($row->batch_date)).')'

@@ -8,6 +8,7 @@ use App\Models\OrderItem;
 use App\Services\FifoCostService;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\DB;
 use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\Style\Conditional;
 use PhpOffice\PhpSpreadsheet\Style\Fill;
@@ -62,6 +63,22 @@ class SaleListExport extends BaseExcelExport
     /** Titik potong aturan Pending, dibaca sekali per export. */
     private ?Carbon $passiveFrom = null;
 
+    /** Isi kolom Type untuk baris komponen di bawah baris bundle. */
+    private const TYPE_BUNDLE_COMPONENT = 'Isi Bundle';
+
+    /** Penanda di depan nama komponen supaya kelihatan anak dari bundle di atasnya. */
+    private const COMPONENT_PREFIX = '    └ ';
+
+    /**
+     * Modal per komponen bundle untuk chunk order yang sedang ditulis:
+     * [order_item_id][product_id] => {qty, subtotal, is_estimated}.
+     * Diisi ulang tiap chunk supaya memori tidak menumpuk.
+     */
+    private array $componentCosts = [];
+
+    /** Baris komponen bundle, untuk diberi gaya miring sesudah semua baris ditulis. */
+    private array $componentRows = [];
+
     /** Kolom teks panjang yang rata kiri: Customer, Nama Product, dan SKU. */
     private const TEXT_COLUMNS = [3, 4, 5];
 
@@ -88,10 +105,12 @@ class SaleListExport extends BaseExcelExport
                 // jadi export cukup membacanya, tidak menghitung ulang di sini.
                 'orderItems.cost',
                 'orderItems.product:id,name,sku',
-                'orderItems.productBundle:id,sku',
-                'orderItems.productBundle.items.product:id,name',
+                'orderItems.productBundle:id,name,sku',
+                'orderItems.productBundle.items.product:id,name,sku',
             ])
             ->chunk(self::CHUNK_SIZE, function ($orders) use ($sheet, &$row) {
+                $this->loadComponentCosts($orders);
+
                 foreach ($orders as $order) {
                     $row = $this->writeOrder($sheet, $order, $row);
                 }
@@ -100,6 +119,7 @@ class SaleListExport extends BaseExcelExport
         $lastRow = $this->writeTotalRow($sheet, $row);
         $this->finalizeSheet($sheet, count(self::HEADERS), $lastRow, self::CURRENCY_COLUMNS, self::TEXT_COLUMNS);
         $this->highlightEstimatedRows($sheet, $lastRow);
+        $this->styleComponentRows($sheet);
 
         if ($row >= 2) {
             $sheet->getStyle('G2:G'.$row)->getNumberFormat()->setFormatCode('#,##0');
@@ -164,6 +184,16 @@ class SaleListExport extends BaseExcelExport
             }
 
             $this->writeRow($sheet, $currentRow, $values);
+
+            // Bundle dipecah: tiap isinya satu baris di bawah baris bundle,
+            // supaya kelihatan komponen mana yang modalnya masih Pending.
+            if ($item->productBundle) {
+                foreach ($this->componentColumns($item, $order->order_date) as $componentValues) {
+                    $currentRow++;
+                    $this->writeRow($sheet, $currentRow, [null, null, null, ...$componentValues]);
+                    $this->componentRows[] = $currentRow;
+                }
+            }
         }
 
         if ($currentRow > $firstRow) {
@@ -181,7 +211,9 @@ class SaleListExport extends BaseExcelExport
     private function itemColumns(OrderItem $item, $orderDate): array
     {
         if ($item->productBundle) {
-            $name = $item->productBundle->items
+            // Isinya sudah ditulis per baris di bawahnya, jadi di sini cukup
+            // nama bundle-nya. Bundle tanpa nama tetap memakai gabungan isinya.
+            $name = $item->productBundle->name ?: $item->productBundle->items
                 ->map(fn ($bundleItem) => $bundleItem->product->name ?? '-')
                 ->implode(' + ');
             $sku = $item->productBundle->sku ?: '-';
@@ -233,12 +265,100 @@ class SaleListExport extends BaseExcelExport
 
         $quantity = (float) $item->quantity;
         $unitCost = $quantity > 0 ? $cost->total_cost / $quantity : $cost->unit_cost;
+        $label = FifoCostService::costStatusLabel((bool) $cost->is_estimated, $orderDate, $this->passiveFrom);
 
         return [
             $unitCost,
-            $unitPrice - $unitCost,
-            FifoCostService::costStatusLabel((bool) $cost->is_estimated, $orderDate, $this->passiveFrom),
+            // Modal Pending belum final (sebagian masih 0), jadi selisihnya
+            // bukan margin sungguhan: ditulis 0 sampai batch-nya masuk.
+            $label === self::LABEL_PENDING ? 0 : $unitPrice - $unitCost,
+            $label,
         ];
+    }
+
+    /**
+     * Ambil modal per komponen untuk semua baris bundle dalam satu chunk,
+     * sekali query. Sumbernya cost_consumptions baris jual (bukan retur),
+     * yang memang dicatat per produk isi bundle.
+     */
+    private function loadComponentCosts($orders): void
+    {
+        $this->componentCosts = [];
+
+        $itemIds = $orders->flatMap(fn ($order) => $order->orderItems)
+            ->filter(fn ($item) => $item->product_bundle_id)
+            ->pluck('id')
+            ->all();
+
+        if ($itemIds === []) {
+            return;
+        }
+
+        foreach (array_chunk($itemIds, 1000) as $chunk) {
+            DB::table('cost_consumptions')
+                ->whereIn('order_item_id', $chunk)
+                ->whereNull('sale_return_item_id')
+                ->groupBy('order_item_id', 'product_id')
+                ->selectRaw('order_item_id, product_id, SUM(qty) AS qty, SUM(subtotal) AS subtotal, MAX(is_estimated) AS is_estimated')
+                ->get()
+                ->each(function ($row) {
+                    $this->componentCosts[(int) $row->order_item_id][(int) $row->product_id] = $row;
+                });
+        }
+    }
+
+    /**
+     * Baris-baris isi bundle (kolom D sampai M) untuk satu order item bundle.
+     *
+     * Qty dan Harga Modal di sini dalam satuan dasar komponen (pcs), karena
+     * itulah yang diambil dari batch: jual 10 bundle berisi 2 A memakai 20 A.
+     * Unit Price dan Margin dikosongkan: harga jual milik bundle, tidak
+     * terbagi ke isinya.
+     */
+    private function componentColumns(OrderItem $item, $orderDate): array
+    {
+        $bundleQty = (float) ($item->qty_base ?: $item->quantity);
+        $costs = $this->componentCosts[$item->id] ?? [];
+        $rows = [];
+
+        // Satu baris per produk: bundle yang memuat produk sama dua kali
+        // dijumlahkan, sama seperti di catatan modalnya.
+        foreach ($item->productBundle->items->groupBy('product_id') as $productId => $bundleItems) {
+            $product = $bundleItems->first()->product;
+            $cost = $costs[(int) $productId] ?? null;
+
+            $qty = $cost !== null
+                ? (float) $cost->qty
+                : $bundleQty * (float) $bundleItems->sum(fn ($bundleItem) => $bundleItem->quantity ?? 1);
+            $unitCost = $cost !== null && $qty > 0 ? (float) $cost->subtotal / $qty : 0;
+
+            $rows[] = [
+                self::COMPONENT_PREFIX.($product->name ?? '-'),
+                $product->sku ?? '-',
+                self::TYPE_BUNDLE_COMPONENT,
+                $qty,
+                'Pcs',
+                null,
+                null,
+                $unitCost,
+                null,
+                $cost !== null
+                    ? FifoCostService::costStatusLabel((bool) $cost->is_estimated, $orderDate, $this->passiveFrom)
+                    : null,
+            ];
+        }
+
+        return $rows;
+    }
+
+    /** Baris isi bundle ditulis miring dan abu-abu supaya terbaca sebagai rincian. */
+    private function styleComponentRows(Worksheet $sheet): void
+    {
+        foreach ($this->componentRows as $row) {
+            $sheet->getStyle('D'.$row.':M'.$row)->getFont()
+                ->setItalic(true)
+                ->getColor()->setARGB('FF595959');
+        }
     }
 
     /**
