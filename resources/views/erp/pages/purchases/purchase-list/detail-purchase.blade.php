@@ -61,35 +61,84 @@
                                             <tr>
                                                 <th>Product</th>
                                                 <th>Price</th>
-                                                <th>Freight</th>
                                                 <th>QTY</th>
                                                 <th>Stock In</th>
+                                                <th class="text-end">Freight</th>
                                                 <th class="text-end">Amount</th>
                                             </tr>
                                         </thead>
                                         <tbody>
+                                            @php
+                                                $stockInFreightTotal = 0;
+                                            @endphp
                                             @foreach ($purchase->purchaseItems as $item)
+                                                @php
+                                                    $conversion = max(1, (float) ($item->unit_conversion_value ?: 1));
+                                                    $unitName = $item->unit_name ?: 'Pcs';
+                                                    $stockInInUnit = $item->stockInBase() / $conversion;
+
+                                                    // Freight Stock In dicatat per satuan beli, jadi
+                                                    // totalnya = qty stock in (satuan beli) x freight.
+                                                    $itemFreight = $item->inventoryItems
+                                                        ->flatMap->inventoryStockIn
+                                                        ->sum(fn ($history) => ((float) $history->stock_in / $conversion) * (float) $history->freight);
+                                                    $stockInFreightTotal += $itemFreight;
+                                                @endphp
                                                 <tr>
                                                     <td>{{ $item->purchaseProduct?->name ?? $item->product_name ?? '-' }}</td>
-                                                    <td>Rp. {{ number_format($item->price, 0, ',', '.') }}</td>
-                                                    <td>Rp. {{ number_format($item->freight, 0, ',', '.') }}</td>
-                                                    <td>{{ number_format($item->quantity, 0, ',', '.') }}</td>
-                                                    @php $stockInInUnit = $item->stockInBase() / max(1, $item->unit_conversion_value ?? 1); @endphp
+                                                    <td>Rp. {{ number_format($item->price, 0, ',', '.') }}
+                                                        <span class="text-muted fs-11">/ {{ $unitName }}</span></td>
+                                                    <td>{{ number_format($item->quantity, 0, ',', '.') }} {{ $unitName }}</td>
                                                     <td><span class="fw-bold text-success">{{ number_format($stockInInUnit, 0, ',', '.') }}/{{ number_format($item->quantity, 0, ',', '.') }}</span></td>
+                                                    <td class="text-end">
+                                                        @if ($itemFreight > 0)
+                                                            Rp. {{ number_format($itemFreight, 0, ',', '.') }}
+                                                        @else
+                                                            <span class="text-muted">-</span>
+                                                        @endif
+                                                    </td>
                                                     <td class="text-end">Rp.
                                                         {{ number_format($item->subtotal, 0, ',', '.') }}</td>
                                                 </tr>
                                             @endforeach
                                             @php
-                                                $totalAmount = $purchase->purchaseItems->sum('subtotal');
+                                                // Rincian dibaca dari header supaya Grand Total di sini
+                                                // selalu sama dengan Total Amount di kartu kanan.
+                                                $subTotal = (float) $purchase->purchaseItems->sum('subtotal');
+                                                $taxPercent = (float) ($purchase->tax_percent ?? 0);
+                                                $taxAmount = $purchase->tax_amount !== null
+                                                    ? (float) $purchase->tax_amount
+                                                    : $subTotal * $taxPercent / 100;
+                                                // PL lama: freight masih masuk total_amount header.
+                                                $legacyFreight = (float) ($purchase->total_amount_freight ?? 0);
+                                                $grandTotal = (float) $purchase->total_amount;
+                                                $summaryRows = [
+                                                    ['Sub Total', $subTotal, false],
+                                                    ['Tax ('.rtrim(rtrim(number_format($taxPercent, 2, ',', '.'), '0'), ',').'%)', $taxAmount, false],
+                                                ];
+                                                if ($legacyFreight > 0) {
+                                                    $summaryRows[] = ['Freight', $legacyFreight, false];
+                                                }
+                                                $summaryRows[] = ['Grand Total', $grandTotal, true];
                                             @endphp
-                                            <tr>
-                                                <td colspan="4" class="border-0"></td>
-                                                <td class="fw-semibold text-dark text-lg-end border-bottom text-end">Sub
-                                                    Total</td>
-                                                <td class="fw-bold text-dark border-bottom text-end">Rp.
-                                                    {{ number_format($totalAmount, 0, ',', '.') }}</td>
-                                            </tr>
+                                            @foreach ($summaryRows as [$summaryLabel, $summaryValue, $isGrand])
+                                                <tr class="{{ $isGrand ? 'bg-gray-100' : '' }}">
+                                                    <td colspan="4" class="border-0"></td>
+                                                    <td class="{{ $isGrand ? 'fw-bold' : 'fw-semibold' }} text-dark border-bottom text-end">
+                                                        {{ $summaryLabel }}</td>
+                                                    <td class="fw-bold text-dark border-bottom text-end text-nowrap">Rp.
+                                                        {{ number_format($summaryValue, 0, ',', '.') }}</td>
+                                                </tr>
+                                            @endforeach
+                                            @if ($stockInFreightTotal > 0)
+                                                <tr>
+                                                    <td colspan="4" class="border-0"></td>
+                                                    <td class="text-muted border-bottom text-end">Freight Stock In
+                                                        <span class="d-block fs-11">ditagih terpisah di Freight Payment</span></td>
+                                                    <td class="text-muted border-bottom text-end text-nowrap">Rp.
+                                                        {{ number_format($stockInFreightTotal, 0, ',', '.') }}</td>
+                                                </tr>
+                                            @endif
                                         </tbody>
                                     </table>
                                 </div>
