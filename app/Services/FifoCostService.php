@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\CostLayer;
 use App\Models\CostSetting;
+use App\Models\ProductionStockSnapshot;
 use App\Models\StockOpname;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Cache;
@@ -885,13 +886,21 @@ class FifoCostService
     }
 
     /**
-     * Stok awal per produk: kuantitas gudang DITAMBAH kuantitas produksi,
-     * dinilai dengan opening_rate milik gudang.
+     * Stok awal per produk: kuantitas gudang DITAMBAH kuantitas produksi.
      *
-     * Harga stok awal hanya dicatat sekali, di inventory_stocks.opening_rate.
-     * production_stocks tidak punya kolom harga sama sekali, jadi stok awal
-     * produksi dinilai dengan rate yang sama — barangnya memang produk yang
-     * sama, hanya beda tempat menyimpannya.
+     * Kalau tanggal mulai pembukuan disetel, kuantitas produksinya adalah stok
+     * yang BENAR-BENAR ada di produksi pada tanggal itu, diambil dari snapshot
+     * harian (closing hari sebelumnya). Dulu dipakai production_stocks.
+     * opening_stock, yaitu angka saat sistem pertama dipakai (2025): jumlahnya
+     * sudah basi dan harganya 0, sehingga seluruh stok yang ada di tanggal
+     * mulai pembukuan dibuang. Begitu batch pembelian sesudahnya habis,
+     * penjualan jatuh ke Pending padahal barangnya masih di rak.
+     *
+     * Kuantitas gudang tetap dari inventory_stocks.opening_stock: gudang tidak
+     * punya snapshot harian.
+     *
+     * Harganya opening_rate kalau diisi, kalau tidak lihat
+     * openingRatesFromPurchases().
      *
      * @param  array<int>|null  $scope
      * @return array<int, array{qty: float, rate: float}>
@@ -931,29 +940,26 @@ class FifoCostService
                 ];
             });
 
-        DB::table('production_stocks')
-            ->select('product_id', DB::raw('SUM(opening_stock) AS qty'))
-            ->where('opening_stock', '>', 0)
-            ->when($scope !== null, fn ($query) => $query->whereIn('product_id', $scope))
-            ->groupBy('product_id')
-            ->orderBy('product_id')
-            ->get()
-            ->each(function ($row) use (&$opening) {
-                $productId = (int) $row->product_id;
+        foreach ($this->openingProductionQty($scope) as $productId => $qty) {
+            $opening[$productId] ??= ['qty' => 0.0, 'rate' => 0.0];
+            $opening[$productId]['qty'] += $qty;
+        }
 
-                $opening[$productId] ??= ['qty' => 0.0, 'rate' => 0.0];
-                $opening[$productId]['qty'] += (float) $row->qty;
-            });
+        // Harga: opening_rate kalau diisi, kalau tidak dari harga beli.
+        $tanpaRate = array_keys(array_filter($opening, fn ($item) => $item['qty'] > 0 && $item['rate'] <= 0));
 
-        // Stok awal yang harganya belum diisi TIDAK dibuatkan batch.
+        foreach ($this->openingRatesFromPurchases($tanpaRate) as $productId => $rate) {
+            $opening[$productId]['rate'] = $rate;
+        }
+
+        // Stok awal yang TETAP tidak punya harga tidak dibuatkan batch.
         //
-        // Opening rate 0 itu data yang belum diisi, bukan barang gratis. Kalau
-        // tetap dijadikan batch, dia duduk paling depan di antrian FIFO dan
-        // menelan penjualan-penjualan awal dengan modal nol — dan celakanya
-        // tidak ditandai taksiran, karena secara teknis batch-nya "ada".
-        // Dilewati saja: penjualannya akan jatuh ke harga taksiran dari batch
-        // pembelian yang diketahui, dan ketahuan sebagai baris yang perlu
-        // dibereskan.
+        // Harga 0 itu data yang belum ada, bukan barang gratis. Kalau tetap
+        // dijadikan batch, dia duduk paling depan di antrian FIFO dan menelan
+        // penjualan-penjualan awal dengan modal nol — dan celakanya tidak
+        // ditandai taksiran, karena secara teknis batch-nya "ada". Dilewati
+        // saja: penjualannya jatuh ke Pending/Taksiran dan ketahuan sebagai
+        // baris yang perlu dibereskan.
         $this->openingWithoutRate = [];
 
         foreach ($opening as $productId => $item) {
@@ -963,6 +969,106 @@ class FifoCostService
         }
 
         return array_filter($opening, fn ($item) => $item['qty'] > 0 && $item['rate'] > 0);
+    }
+
+    /**
+     * Kuantitas stok produksi saat pembukuan FIFO dimulai, per produk.
+     *
+     * Dengan tanggal mulai: closing snapshot terakhir sebelum tanggal itu,
+     * yaitu stok di awal hari pertama pembukuan. Produk yang tidak punya
+     * snapshot sebelum tanggal itu jatuh ke production_stocks.opening_stock.
+     * Tanpa tanggal mulai: production_stocks.opening_stock seperti dulu.
+     *
+     * @param  array<int>|null  $scope
+     * @return array<int, float>
+     */
+    private function openingProductionQty(?array $scope): array
+    {
+        $qty = [];
+
+        DB::table('production_stocks')
+            ->select('product_id', DB::raw('SUM(opening_stock) AS qty'))
+            ->where('opening_stock', '>', 0)
+            ->when($scope !== null, fn ($query) => $query->whereIn('product_id', $scope))
+            ->groupBy('product_id')
+            ->get()
+            ->each(function ($row) use (&$qty) {
+                $qty[(int) $row->product_id] = (float) $row->qty;
+            });
+
+        if ($this->startDate === null || ! Schema::hasTable('production_stock_snapshots')) {
+            return $qty;
+        }
+
+        foreach (ProductionStockSnapshot::previousClosingStocks($this->startDate) as $productId => $closing) {
+            $productId = (int) $productId;
+
+            if ($scope !== null && ! in_array($productId, $scope, true)) {
+                continue;
+            }
+
+            // Snapshot ada = itulah stok sebenarnya, berapa pun angkanya
+            // (termasuk 0 atau minus, yang berarti tidak ada stok untuk dinilai).
+            $qty[$productId] = max(0.0, (float) $closing);
+        }
+
+        return $qty;
+    }
+
+    /**
+     * Harga stok awal untuk produk yang opening_rate-nya belum diisi.
+     *
+     * Urutannya: harga pembelian PERTAMA sejak tanggal mulai pembukuan, lalu
+     * pembelian terakhir SEBELUM tanggal itu kalau sesudahnya tidak ada.
+     * Sengaja bukan kebalikannya: pembelian sebelum tanggal mulai masih
+     * bercampur data uji coba (mis. 200 per Dus isi 500 = 0,4 per pcs),
+     * sedangkan sejak tanggal mulai harganya sudah bersih dan dekat dengan
+     * harga barang di rak hari itu. Dua-duanya diambil dari purchase item
+     * berstatus Purchase Account dengan harga > 0, jadi angkanya tetap dan
+     * tidak bergeser setiap rebuild.
+     *
+     * Produk yang tidak pernah dibeli tidak dapat harga di sini; stoknya tetap
+     * tidak dibuatkan batch.
+     *
+     * @param  array<int>  $productIds
+     * @return array<int, float>
+     */
+    private function openingRatesFromPurchases(array $productIds): array
+    {
+        if ($productIds === []) {
+            return [];
+        }
+
+        $start = $this->startDate?->toDateString();
+        $before = [];
+        $after = [];
+
+        foreach (array_chunk($productIds, 1000) as $chunk) {
+            DB::table('purchase_items as pi')
+                ->join('purchases as p', 'p.id', '=', 'pi.purchase_id')
+                ->whereNull('pi.deleted_at')
+                ->whereNull('p.deleted_at')
+                ->where('pi.status', self::PURCHASE_ITEM_STATUS)
+                ->where('pi.final_price', '>', 0)
+                ->whereIn('pi.product_id', $chunk)
+                ->orderBy('p.purchase_date')
+                ->orderBy('pi.id')
+                ->select('pi.product_id', 'pi.final_price', 'pi.unit_conversion_value', 'p.purchase_date')
+                ->get()
+                ->each(function ($row) use (&$before, &$after, $start) {
+                    $productId = (int) $row->product_id;
+                    $cost = $this->baseUnitCost($row->final_price, $row->unit_conversion_value);
+
+                    if ($start === null || (string) $row->purchase_date < $start) {
+                        // Urut naik, jadi yang terakhir tertulis = paling baru.
+                        $before[$productId] = $cost;
+                    } else {
+                        $after[$productId] ??= $cost;
+                    }
+                });
+        }
+
+        return $after + $before;
     }
 
     /**
